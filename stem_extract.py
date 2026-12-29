@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -57,6 +58,13 @@ class NiSTEMApp(tk.Tk):
         self.status_var = tk.StringVar(value="Add audio files to get started.")
         self.file_count_var = tk.StringVar(value="No files selected")
         self.device_var = tk.StringVar(value=self._device_name())
+        self.total_files = 0
+        self.completed_files = 0
+        self.start_time = 0.0
+        self.file_start_time = 0.0
+        self.file_durations: list[float] = []
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.progress_detail_var = tk.StringVar(value="")
         self._build_ui()
         self.after(100, self._poll_messages)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -202,10 +210,18 @@ class NiSTEMApp(tk.Tk):
         progress_row = ttk.Frame(root)
         progress_row.grid(row=5, column=0, sticky="ew", pady=(14, 4))
         progress_row.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(progress_row, mode="indeterminate")
+        self.progress = ttk.Progressbar(
+            progress_row,
+            mode="determinate",
+            maximum=100,
+            variable=self.progress_var,
+        )
         self.progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(progress_row, textvariable=self.progress_detail_var, anchor="w").grid(
+            row=1, column=0, sticky="ew", pady=(4, 0)
+        )
         ttk.Label(progress_row, textvariable=self.status_var, anchor="w").grid(
-            row=1, column=0, sticky="ew", pady=(5, 0)
+            row=2, column=0, sticky="ew", pady=(2, 0)
         )
 
         activity_frame = ttk.LabelFrame(root, text="  Activity  ", padding=(10, 8))
@@ -303,9 +319,10 @@ class NiSTEMApp(tk.Tk):
         self.start_button.configure(state="disabled" if busy or not self.files else "normal")
         self.cancel_button.configure(state="normal" if busy else "disabled")
         if busy:
-            self.progress.start(12)
+            self.progress.configure(mode="determinate", maximum=100)
+            self.progress_var.set(0.0)
         else:
-            self.progress.stop()
+            self.progress_var.set(100.0)
 
     def _start(self) -> None:
         if not self.files:
@@ -324,6 +341,10 @@ class NiSTEMApp(tk.Tk):
             return
 
         self.cancel_requested = False
+        self.total_files = len(self.files)
+        self.completed_files = 0
+        self.start_time = time.monotonic()
+        self.file_durations.clear()
         self.run_log_path = log_dir / f"separation_{datetime.now():%Y%m%d_%H%M%S}.log"
         self.log_button.configure(state="disabled")
         self.activity.configure(state="normal")
@@ -379,8 +400,12 @@ class NiSTEMApp(tk.Tk):
                 log_file.flush()
                 continue
 
-            self.messages.put(("status", f"Separating {index} of {len(files)}: {source.name}"))
-            self.messages.put(("log", f"\n[{index}/{len(files)}] {source.name}"))
+            self.file_start_time = time.monotonic()
+            total = len(files)
+            base = (index - 1) / total * 100
+            self.messages.put(("status", f"Separating {index} of {total}: {source.name}"))
+            self.messages.put(("log", f"\n[{index}/{total}] {source.name}"))
+            self.messages.put(("progress", base))
             log_file.write(f"\n--- {source} ---\n")
             log_file.flush()
             cli_args = [
@@ -436,7 +461,7 @@ class NiSTEMApp(tk.Tk):
                                 if line:
                                     log_file.write(line + "\n")
                                     log_file.flush()
-                                    self.messages.put(("log", line))
+                                    self._emit_log(line, base, total)
                             elif self.process.poll() is not None:
                                 break
                             else:
@@ -448,13 +473,14 @@ class NiSTEMApp(tk.Tk):
                         if line:
                             log_file.write(line + "\n")
                             log_file.flush()
-                            self.messages.put(("log", line))
+                            self._emit_log(line, base, total)
                 result = self.process.wait()
                 self.process = None
                 if worker_log_path.exists():
                     worker_log_path.unlink()
                 if result == 0:
                     completed.append(destination)
+                    self.file_durations.append(time.monotonic() - self.file_start_time)
                 elif self.cancel_requested:
                     break
                 else:
@@ -480,12 +506,46 @@ class NiSTEMApp(tk.Tk):
         self.status_var.set("Stopping…")
         self.cancel_button.configure(state="disabled")
 
+    def _emit_log(self, line: str, base: float, total: int) -> None:
+        self.messages.put(("log", line))
+        pct = self._parse_percent(line)
+        if pct is not None:
+            self.messages.put(("progress", min(100.0, base + pct / total)))
+
+    @staticmethod
+    def _parse_percent(line: str) -> int | None:
+        match = re.search(r"\b(\d{1,3})\s*%\b", line)
+        if match:
+            value = int(match.group(1))
+            if 0 <= value <= 100:
+                return value
+        return None
+
+    @staticmethod
+    def _format_seconds(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        minutes, secs = divmod(seconds, 60)
+        return f"{minutes}:{secs:02d}"
+
+    def _refresh_progress_detail(self) -> None:
+        elapsed = time.monotonic() - self.start_time if self.start_time else 0.0
+        fraction = self.progress_var.get() / 100.0
+        parts = [f"Elapsed {self._format_seconds(elapsed)}"]
+        if 0.0 < fraction < 1.0:
+            remaining = elapsed / fraction - elapsed
+            parts.append(f"ETA {self._format_seconds(remaining)}")
+        self.progress_detail_var.set(" • ".join(parts))
+
     def _poll_messages(self) -> None:
         try:
             while True:
                 kind, value = self.messages.get_nowait()
                 if kind == "status":
                     self.status_var.set(value)
+                    self._refresh_progress_detail()
+                elif kind == "progress":
+                    self.progress_var.set(float(value))
+                    self._refresh_progress_detail()
                 elif kind == "log":
                     self._append_activity(value)
                 elif kind == "error":
@@ -496,6 +556,10 @@ class NiSTEMApp(tk.Tk):
                     count = int(count_text)
                     failed = failed_text.splitlines() if failed_text else []
                     cancelled = cancelled_text == "True"
+                    self.progress_var.set(100.0)
+                    self.progress_detail_var.set(
+                        f"Elapsed {self._format_seconds(time.monotonic() - self.start_time)}"
+                    )
                     self._set_busy(False)
                     self.cancel_requested = False
                     self.log_button.configure(state="normal")
