@@ -8,11 +8,20 @@ import sys
 import threading
 import time
 import traceback
+import ctypes
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
+
+try:  # Windows DPI awareness before Tk creates the root window
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)  # per-monitor v2
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 APP_DIR = (
@@ -22,7 +31,7 @@ APP_DIR = (
 )
 DEFAULT_OUTPUT = APP_DIR / "Separated Stems"
 MODEL = "htdemucs.yaml"
-APP_VERSION = "2.1"
+APP_VERSION = "2.2"
 SUPPORTED = (
     ("Audio files", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus"),
     ("All files", "*.*"),
@@ -33,17 +42,23 @@ class NiSTEMApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"NiSTEM v{APP_VERSION}")
-        self.geometry("900x680")
-        self.minsize(720, 560)
+        self.geometry("900x700")
+        self.minsize(720, 620)
+        try:
+            self.iconbitmap(APP_DIR / "nistem.ico")
+        except Exception:
+            pass
 
         style = ttk.Style(self)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        style.configure("NiSTEM.Title.TLabel", font=("Segoe UI", 21, "bold"))
-        style.configure("NiSTEM.Subtitle.TLabel", font=("Segoe UI", 10))
-        style.configure("NiSTEM.Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 8))
-        style.configure("NiSTEM.TButton", padding=(10, 7))
-        style.configure("NiSTEM.Treeview", rowheight=28, font=("Segoe UI", 9))
+        if "winnative" in style.theme_names():
+            style.theme_use("winnative")
+        elif "classic" in style.theme_names():
+            style.theme_use("classic")
+        style.configure("NiSTEM.Title.TLabel", font=("Segoe UI", 16, "bold"))
+        style.configure("NiSTEM.Subtitle.TLabel", font=("Segoe UI", 9))
+        style.configure("NiSTEM.Primary.TButton", font=("Segoe UI", 9), padding=(10, 6))
+        style.configure("NiSTEM.TButton", font=("Segoe UI", 9), padding=(8, 5))
+        style.configure("NiSTEM.Treeview", rowheight=24, font=("Segoe UI", 9))
         style.configure("NiSTEM.Treeview.Heading", font=("Segoe UI", 9, "bold"))
 
         self.files: list[Path] = []
@@ -57,6 +72,8 @@ class NiSTEMApp(tk.Tk):
         self.output_var = tk.StringVar(value=str(DEFAULT_OUTPUT))
         self.status_var = tk.StringVar(value="Add audio files to get started.")
         self.file_count_var = tk.StringVar(value="No files selected")
+        self.device_mode = tk.StringVar(value="auto")
+        self._cuda_available_cache: bool | None = None
         self.device_var = tk.StringVar(value=self._device_name())
         self.total_files = 0
         self.completed_files = 0
@@ -69,17 +86,39 @@ class NiSTEMApp(tk.Tk):
         self.after(100, self._poll_messages)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
+    def _cuda_available(self) -> bool:
+        if self._cuda_available_cache is not None:
+            return self._cuda_available_cache
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            self._cuda_available_cache = bool(torch.cuda.is_available())
+        except Exception:
+            self._cuda_available_cache = False
+        return self._cuda_available_cache
+
+    def _device_lock(self) -> str | None:
+        lock_path = APP_DIR / ".nistem_device"
+        try:
+            value = lock_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            return None
+        return value if value in ("cpu", "cuda", "auto") else None
+
     def _device_name(self) -> str:
-        if (APP_DIR / ".venv-gpu" / "gpu-ready.txt").exists():
+        mode = self.device_mode.get()
+        if mode == "cpu":
+            return "CPU"
+        if mode == "cuda":
             return "NVIDIA CUDA"
-        return "CPU"
+        return "NVIDIA CUDA" if self._cuda_available() else "CPU"
 
     def _build_ui(self) -> None:
         root = ttk.Frame(self, padding=(22, 18))
         root.pack(fill="both", expand=True)
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(2, weight=3)
-        root.rowconfigure(6, weight=2)
+        root.rowconfigure(2, weight=1)
+        root.rowconfigure(7, weight=3)
 
         header = ttk.Frame(root)
         header.grid(row=0, column=0, sticky="ew")
@@ -105,10 +144,10 @@ class NiSTEMApp(tk.Tk):
         self.device_badge.grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
         self._style_device_badge()
 
-        ttk.Separator(root).grid(row=1, column=0, sticky="ew", pady=(14, 16))
+        ttk.Separator(root).grid(row=1, column=0, sticky="ew", pady=(10, 12))
 
         files_frame = ttk.LabelFrame(root, text="  Audio files  ", padding=(12, 10))
-        files_frame.grid(row=2, column=0, sticky="nsew")
+        files_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 0))
         files_frame.columnconfigure(0, weight=1)
         files_frame.rowconfigure(0, weight=1)
         self.file_tree = ttk.Treeview(
@@ -137,10 +176,10 @@ class NiSTEMApp(tk.Tk):
             text="Add audio files to see them here. You can select multiple files.",
             anchor="center",
         )
-        self.empty_hint.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+        self.empty_hint.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
 
         file_actions = ttk.Frame(files_frame)
-        file_actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        file_actions.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.add_button = ttk.Button(
             file_actions,
             text="Add audio files…",
@@ -165,7 +204,7 @@ class NiSTEMApp(tk.Tk):
         ttk.Label(file_actions, textvariable=self.file_count_var).pack(side="right", padx=(8, 0))
 
         output_frame = ttk.LabelFrame(root, text="  Save stems in  ", padding=(12, 10))
-        output_frame.grid(row=3, column=0, sticky="ew", pady=(14, 0))
+        output_frame.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         output_frame.columnconfigure(0, weight=1)
         self.output_entry = ttk.Entry(output_frame, textvariable=self.output_var)
         self.output_entry.grid(row=0, column=0, sticky="ew")
@@ -174,8 +213,37 @@ class NiSTEMApp(tk.Tk):
         )
         self.browse_output_button.grid(row=0, column=1, padx=(8, 0))
 
+        device_frame = ttk.LabelFrame(root, text="  Device  ", padding=(12, 8))
+        device_frame.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        device_frame.columnconfigure(0, weight=1)
+        self.device_auto_radio = ttk.Radiobutton(
+            device_frame,
+            text="Auto (detect)",
+            variable=self.device_mode,
+            value="auto",
+            command=self._refresh_device,
+        )
+        self.device_auto_radio.grid(row=0, column=0, sticky="w")
+        self.device_cpu_radio = ttk.Radiobutton(
+            device_frame,
+            text="CPU",
+            variable=self.device_mode,
+            value="cpu",
+            command=self._refresh_device,
+        )
+        self.device_cpu_radio.grid(row=0, column=1, sticky="w", padx=(18, 0))
+        self.device_cuda_radio = ttk.Radiobutton(
+            device_frame,
+            text="NVIDIA CUDA (GPU)",
+            variable=self.device_mode,
+            value="cuda",
+            command=self._refresh_device,
+        )
+        self.device_cuda_radio.grid(row=0, column=2, sticky="w", padx=(18, 0))
+        self._refresh_device()
+
         actions = ttk.Frame(root)
-        actions.grid(row=4, column=0, sticky="ew", pady=(14, 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(10, 0))
         self.start_button = ttk.Button(
             actions,
             text="Separate stems",
@@ -208,7 +276,7 @@ class NiSTEMApp(tk.Tk):
         self.open_button.pack(side="right", padx=(0, 8))
 
         progress_row = ttk.Frame(root)
-        progress_row.grid(row=5, column=0, sticky="ew", pady=(14, 4))
+        progress_row.grid(row=6, column=0, sticky="ew", pady=(10, 2))
         progress_row.columnconfigure(0, weight=1)
         self.progress = ttk.Progressbar(
             progress_row,
@@ -218,14 +286,14 @@ class NiSTEMApp(tk.Tk):
         )
         self.progress.grid(row=0, column=0, sticky="ew")
         ttk.Label(progress_row, textvariable=self.progress_detail_var, anchor="w").grid(
-            row=1, column=0, sticky="ew", pady=(4, 0)
+            row=1, column=0, sticky="ew", pady=(3, 0)
         )
         ttk.Label(progress_row, textvariable=self.status_var, anchor="w").grid(
-            row=2, column=0, sticky="ew", pady=(2, 0)
+            row=2, column=0, sticky="ew", pady=(1, 0)
         )
 
         activity_frame = ttk.LabelFrame(root, text="  Activity  ", padding=(10, 8))
-        activity_frame.grid(row=6, column=0, sticky="nsew", pady=(8, 0))
+        activity_frame.grid(row=7, column=0, sticky="nsew", pady=(8, 0))
         activity_frame.columnconfigure(0, weight=1)
         activity_frame.rowconfigure(0, weight=1)
         self.activity = ScrolledText(
@@ -249,6 +317,26 @@ class NiSTEMApp(tk.Tk):
             self.device_badge.configure(background="#e5f4e9", foreground="#176b37")
         else:
             self.device_badge.configure(background="#e9eef8", foreground="#315487")
+
+    def _refresh_device(self) -> None:
+        lock = self._device_lock()
+        mode = self.device_mode.get()
+        if lock:
+            mode = lock
+            self.device_mode.set(mode)
+        self.device_var.set(self._device_name())
+        self._style_device_badge()
+        show_selector = not lock
+        cuda_ok = self._cuda_available()
+        self.device_auto_radio.configure(state="normal" if show_selector else "disabled")
+        self.device_cpu_radio.configure(state="normal" if show_selector else "disabled")
+        self.device_cuda_radio.configure(
+            state="normal" if (show_selector and cuda_ok) else "disabled"
+        )
+        if self.device_mode.get() == "cuda" and not cuda_ok:
+            self.device_mode.set("cpu")
+            self.device_var.set(self._device_name())
+            self._style_device_badge()
 
     def _append_activity(self, text: str) -> None:
         self.activity.configure(state="normal")
@@ -366,6 +454,10 @@ class NiSTEMApp(tk.Tk):
         python = APP_DIR / env_dir / "Scripts" / "python.exe"
         runtime_dir = APP_DIR if getattr(sys, "frozen", False) else python.parent
         ffmpeg_executable = runtime_dir / "ffmpeg.exe"
+        use_gpu = (
+            self.device_mode.get() == "cuda"
+            or (self.device_mode.get() == "auto" and self._cuda_available())
+        )
         if not getattr(sys, "frozen", False) and not python.exists():
             self.messages.put(("error", "NiSTEM's Python environment is missing. Run setup.bat again."))
             return
@@ -383,7 +475,7 @@ class NiSTEMApp(tk.Tk):
             return
 
         log_file.write(f"NiSTEM run started: {datetime.now().isoformat(timespec='seconds')}\n")
-        log_file.write(f"Processing mode: {'NVIDIA CUDA' if gpu_ready.exists() else 'CPU'}\n")
+        log_file.write(f"Processing mode: {'NVIDIA CUDA' if use_gpu else 'CPU'}\n")
         log_file.write(f"Python: {python}\nFFmpeg: {ffmpeg_executable}\nModel: {MODEL}\n\n")
         log_file.flush()
 
@@ -421,7 +513,7 @@ class NiSTEMApp(tk.Tk):
                 "--log_level",
                 "info",
             ]
-            if gpu_ready.exists():
+            if use_gpu:
                 cli_args.append("--use_autocast")
             worker_log_path = self.run_log_path.with_name(
                 f"{self.run_log_path.stem}_{index}.worker.log"
@@ -514,7 +606,7 @@ class NiSTEMApp(tk.Tk):
 
     @staticmethod
     def _parse_percent(line: str) -> int | None:
-        match = re.search(r"\b(\d{1,3})\s*%\b", line)
+        match = re.search(r"\b(\d{1,3})\s*%", line)
         if match:
             value = int(match.group(1))
             if 0 <= value <= 100:
