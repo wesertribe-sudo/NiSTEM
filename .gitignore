@@ -1,0 +1,14 @@
+.venv/
+.venv-gpu/
+__pycache__/
+logs/
+models/
+Separated Stems/
+*.log
+build/
+dist/
+release/
+*.py[cod]
+.DS_Store
+Thumbs.db
+NiSTEM.spec
